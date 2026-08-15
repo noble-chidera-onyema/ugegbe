@@ -43,7 +43,7 @@ EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 # Llama 3.3 70B on Groq. Switch to llama-3.1-8b-instant for faster/cheaper
 # iteration if the 70B latency becomes a bottleneck during development.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 # Five chunks of context. Tunable. The Week 8 evaluation harness will
 # decide whether 3, 5, or 10 retrieves the best accuracy.

@@ -48,7 +48,7 @@ CHROMA_DB_PATH = PROJECT_ROOT / "chroma_db"
 COLLECTION_NAME = "ai_act_v1"
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 TOP_K = 8
 WRAP_WIDTH = 88
 
