@@ -244,7 +244,7 @@ def ask(client: Groq, question: str, retrieved_nodes) -> str:
     retrieved_nodes = fit_passages(list(retrieved_nodes), PASSAGE_CHAR_BUDGET)
     user_prompt = build_user_prompt(question, retrieved_nodes)
 
-    return chat(
+    answer = chat(
         client,
         [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -253,6 +253,9 @@ def ask(client: Groq, question: str, retrieved_nodes) -> str:
         max_tokens=MAX_COMPLETION_TOKENS,
         temperature=0.1,  # low temperature for factual, low-creativity answers
     )
+    # gpt-oss sometimes writes citations with full-width brackets, e.g.
+    # \u3010page 51\u3011; normalise them to the [page 51] form the prompt asks for.
+    return answer.replace("\u3010", "[").replace("\u3011", "]")
 
 
 def print_chunks(retrieved_nodes) -> None:
