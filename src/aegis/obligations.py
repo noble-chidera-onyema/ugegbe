@@ -29,7 +29,6 @@ import json
 import os
 import sys
 import textwrap
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -57,8 +56,10 @@ COLLECTION_NAME = "ai_act_v1"
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 GROQ_MODEL = get_model()  # kept for older imports; calls read get_model() live
 WRAP_WIDTH = 88
-EXPLANATION_MAX_TOKENS = 1500  # gpt-oss reasoning tokens count against this
-EXPLANATION_WORKERS = 4  # per-Article notes are generated in parallel
+# All per-Article notes come from ONE call. Sixteen separate calls (one per
+# high-risk Article) would far exceed Groq's free-tier limit of about 8,000
+# tokens per minute. gpt-oss reasoning tokens count against this limit too.
+EXPLANATION_MAX_TOKENS = 3500
 
 ComplianceLevel = Literal["required", "conditional", "recommended", "voluntary", "cease"]
 
@@ -441,6 +442,56 @@ Example (system assigned high-risk, obligation Article 9): "Because your system 
 """
 
 
+BATCH_EXPLANATION_SYSTEM_PROMPT = EXPLANATION_SYSTEM_PROMPT.replace(
+    "Your job is to write a short note (2 to 3 sentences) explaining why this "
+    "particular obligation applies to their specific system description.",
+    "Your job is to write, for EACH listed obligation, a short note (2 sentences) "
+    "explaining why that obligation applies to their specific system description.",
+).replace(
+    "5. Output plain text only. No JSON, no markdown, no preamble.",
+    '5. Output ONLY a JSON object mapping each obligation\'s Article label to its '
+    'note, for example {"Article 9": "...", "Article 10": "..."}. Include every '
+    "listed Article. Plain sentences inside the strings, no markdown.",
+)
+
+
+def explain_obligations(client: Groq, specs: list[ObligationSpec],
+                        system_description: str, tier: str) -> dict[str, str]:
+    """Per-system notes for every obligation in one call: {article: note}.
+
+    Returns {} if the call fails or the reply cannot be parsed; the report
+    then shows the hardcoded obligation text without notes.
+    """
+    if not specs:
+        return {}
+    listing = "\n".join(
+        f"- {spec.article} ({spec.title}): {spec.description}" for spec in specs
+    )
+    user_prompt = (
+        f"Assigned tier (already decided, do not question it): {tier}\n\n"
+        f"System description: {system_description}\n\n"
+        f"Obligations:\n{listing}\n\n"
+        f"Write the JSON object of notes, consistent with the assigned tier."
+    )
+    try:
+        raw = chat(
+            client,
+            [
+                {"role": "system", "content": BATCH_EXPLANATION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=EXPLANATION_MAX_TOKENS,
+            temperature=0.2,
+            json_mode=True,
+        )
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001  (the report must still render)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in data.items() if v}
+
+
 def explain_obligation(client: Groq, spec: ObligationSpec, system_description: str,
                        tier: str) -> str:
     """Generate a 2-3 sentence per-system explanation for a single obligation."""
@@ -520,16 +571,11 @@ def generate_report(classification: Classification, system_description: str,
             "or qualified counsel before relying on any obligation set."
         )
 
-    # The per-Article notes are independent LLM calls, so run them in parallel.
-    with ThreadPoolExecutor(max_workers=EXPLANATION_WORKERS) as pool:
-        explanations = list(pool.map(
-            lambda spec: explain_obligation(client, spec, system_description,
-                                            classification.tier),
-            specs,
-        ))
+    notes = explain_obligations(client, specs, system_description, classification.tier)
 
-    for spec, explanation in zip(specs, explanations):
+    for spec in specs:
         source_text, source_page = find_source_passage(index, spec.article)
+        explanation = notes.get(spec.article, "")
 
         report.obligations.append(Obligation(
             article=spec.article,

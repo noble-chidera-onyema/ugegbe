@@ -30,9 +30,9 @@ from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
 
 try:  # imported as src.aegis.grounded_qa by the app, run directly as a script
-    from src.aegis.llm import chat, get_model
+    from src.aegis.llm import chat, fit_passages, get_model
 except ImportError:  # pragma: no cover
-    from llm import chat, get_model
+    from llm import chat, fit_passages, get_model
 
 
 # --- Configuration ----------------------------------------------------------
@@ -50,7 +50,10 @@ EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 # openai/gpt-oss-120b). gpt-oss is a reasoning model, so the completion limit
 # has to leave room for its reasoning as well as the answer.
 GROQ_MODEL = get_model()  # kept for older imports; calls read get_model() live
-MAX_COMPLETION_TOKENS = 2500
+MAX_COMPLETION_TOKENS = 2000
+# Characters of Act text per question, so prompt plus completion stays under
+# Groq's free-tier limit of about 8,000 tokens per minute.
+PASSAGE_CHAR_BUDGET = 15000
 
 # Five chunks of context. Tunable. The Week 8 evaluation harness will
 # decide whether 3, 5, or 10 retrieves the best accuracy.
@@ -238,6 +241,7 @@ def build_user_prompt(question: str, retrieved_nodes) -> str:
 
 def ask(client: Groq, question: str, retrieved_nodes) -> str:
     """Send question + chunks to Groq, return the generated answer."""
+    retrieved_nodes = fit_passages(list(retrieved_nodes), PASSAGE_CHAR_BUDGET)
     user_prompt = build_user_prompt(question, retrieved_nodes)
 
     return chat(

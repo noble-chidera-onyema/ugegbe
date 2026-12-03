@@ -48,12 +48,14 @@ The EU AI Act (144 pages) is parsed with pdfplumber and split on Article and
 Annex boundaries, so each chunk knows which provision it belongs to and the page
 that provision begins on. The chunks are embedded with
 sentence-transformers/all-MiniLM-L6-v2 and stored in a local Chroma vector
-store (232 chunks). For a classification, Article 5 (prohibited practices) and
-Annex III (high-risk use cases) are always attached, and a retrieval layer adds
-the most relevant other passages. A Groq-hosted model (openai/gpt-oss-120b,
-set with `GROQ_MODEL`) takes the system description plus those passages and
-returns a structured classification with citations. Groq calls retry on rate
-limits and malformed replies (`src/aegis/llm.py`).
+store (232 chunks). For a classification, the Article 5(1) list of prohibited
+practices and Annex III points 1 to 5 are always attached, and a retrieval
+layer fills the rest of a fixed passage budget with the most relevant other
+passages. A Groq-hosted model (openai/gpt-oss-120b, set with `GROQ_MODEL`)
+takes the system description plus those passages and returns a structured
+classification with citations. Every Groq call goes through
+`src/aegis/llm.py`, which keeps each request under the free tier's limit of
+about 8,000 tokens per minute and retries rate limits and malformed replies.
 
 Built in Python with Streamlit, LlamaIndex, Chroma, and Groq. Runs locally with
 `streamlit run app.py`. Deployment target is Streamlit Community Cloud first,
@@ -100,6 +102,21 @@ further against the same 40 cases would fit the test rather than improve the
 task. At 40 cases the margin of error is about 13 points, so these are signals,
 not precise benchmarks.
 
+**Model change.** The v1 to v4 numbers above were measured on Llama 3.3 70B.
+In August 2026 the app moved to openai/gpt-oss-120b ahead of Groq's Llama
+decommission, and in December 2026 v5 changed the prompt (always-attached
+Article 5 and Annex III, a fixed passage budget, and "undetermined" instead
+of a minimal-risk fallback). v5 has not yet been re-measured on this set. To
+measure it:
+
+```
+python -m tests.run_eval --range 1 40 --store eval_combined_v5.json
+python -m tests.run_eval --range 1 10 --set holdout_set.json --store eval_combined_v5_holdout.json
+```
+
+The free Groq tier meters tokens per day, so the 40 cases may need two or
+three batches with `--range`.
+
 ### Held-out validation
 
 To check v4 was not overfit to the 40 development cases, it was run once on 10
@@ -133,6 +150,10 @@ safer direction to err. Full write-ups: `docs/EVAL_RESULTS_v1.md`,
 - The review-flag underfire is a model-overconfidence problem, confirmed on the
   held-out set. The standing caution shown on every classification is the
   current mitigation.
+- v4 got 0 of 2 prohibited cases right on the 40-case set. Live testing in
+  December 2026 found the cause: when retrieval missed Article 5, the prompt
+  told the model to fall back to minimal-risk. v5 always attaches Article 5(1)
+  and returns "undetermined" instead of guessing.
 
 ## Roadmap
 

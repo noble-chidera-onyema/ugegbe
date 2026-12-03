@@ -15,17 +15,21 @@ Changes from v3, each driven by the v3 evaluation results:
    dependent on the model setting the flag.
 
 v5 (December 2026), fixes found in live testing after the move to gpt-oss-120b:
-3. Reliability. Groq calls go through src/aegis/llm.py, which retries
-   transient failures and gives the reasoning model enough completion tokens.
-   Classification was failing about half the time on the live app.
+3. Reliability. Classification was failing about half the time on the live
+   app. The v4 prompt (8 retrieved chunks, about 7,000 tokens) plus
+   max_tokens sat right on Groq's free-tier limit of about 8,000 tokens per
+   minute, so larger chunks tipped requests over. v5 builds the prompt to a
+   fixed passage budget, and calls go through src/aegis/llm.py, which caps
+   each request, retries transient failures and honours retry-after.
 4. No silent downgrade. v4 told the model to answer "minimal-risk" whenever
    the retrieved passages did not cover the case. A public-authority social
    scoring system came back minimal-risk because Article 5 was not retrieved.
    Uncovered or unparseable cases now return "undetermined" with a review flag,
    never the least-regulated tier.
-5. Core provisions always in context. Article 5 and Annex III are attached to
-   every classification prompt, whatever the similarity search returns, so the
-   prohibited and high-risk checks always have the text they depend on.
+5. Core provisions always in context. The Article 5(1) list of prohibited
+   practices and Annex III points 1 to 5 are attached to every classification
+   prompt, whatever the similarity search returns; the search fills the rest
+   of the passage budget.
 
 Kept from v3: Annex-aware indexing, the provision-start-page citation
 convention, the Article 5 gates and exceptions, the Annex III 5(b) fraud
@@ -54,9 +58,9 @@ from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
 
 try:  # imported as src.aegis.classify by the app, as classify by obligations.py
-    from src.aegis.llm import chat, get_model
+    from src.aegis.llm import RequestTooLargeError, chat, fit_passages, get_model
 except ImportError:  # pragma: no cover
-    from llm import chat, get_model
+    from llm import RequestTooLargeError, chat, fit_passages, get_model
 
 
 # --- Configuration ----------------------------------------------------------
@@ -67,12 +71,21 @@ COLLECTION_NAME = "ai_act_v1"
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 GROQ_MODEL = get_model()  # kept for older imports; calls read get_model() live
-TOP_K = 4  # similarity-search chunks, on top of the anchor provisions below
-MAX_COMPLETION_TOKENS = 3000  # reasoning tokens count against this on gpt-oss
+TOP_K = 8  # similarity-search candidates; the passage budget decides how many fit
+MAX_COMPLETION_TOKENS = 1500  # reasoning tokens count against this on gpt-oss
 
-# Provisions attached to every classification prompt. Step 1 of the decision
-# procedure needs Article 5 and Step 2 needs Annex III; leaving them to the
-# similarity search meant they were sometimes missing.
+# Total characters of Act text in one classification prompt (anchors plus
+# search results). About 3,900 tokens: with the system prompt, the
+# description and MAX_COMPLETION_TOKENS this stays under Groq's free-tier
+# limit of about 8,000 tokens per minute.
+PASSAGE_CHAR_BUDGET = 13500
+FALLBACK_PASSAGE_CHAR_BUDGET = 9000  # used once if Groq still says "too large"
+
+# Provisions whose opening chunk is attached to every classification prompt.
+# Step 1 of the decision procedure needs the Article 5(1) list and Step 2
+# needs Annex III; leaving them to the similarity search meant they were
+# sometimes missing. The opening chunks hold Article 5(1)(a) to (h) and
+# Annex III points 1 to 5; later chunks still come in through the search.
 ANCHOR_PROVISIONS = ("Article 5", "Annex III")
 WRAP_WIDTH = 88
 
@@ -241,7 +254,7 @@ class _AnchorNode:
 
 
 def get_anchor_chunks(index: VectorStoreIndex) -> list:
-    """Every chunk of the ANCHOR_PROVISIONS, in document order.
+    """The opening chunk of each ANCHOR_PROVISION.
 
     Read straight from the Chroma collection behind the index, which works for
     both the on-disk index and the in-memory one built on Streamlit Cloud.
@@ -257,31 +270,29 @@ def get_anchor_chunks(index: VectorStoreIndex) -> list:
     except Exception:  # noqa: BLE001
         return []
 
-    nodes = [
-        _AnchorNode(text, meta or {})
-        for text, meta in zip(results.get("documents") or [], results.get("metadatas") or [])
-    ]
-    order = {name: i for i, name in enumerate(ANCHOR_PROVISIONS)}
-    nodes.sort(key=lambda n: (order.get(n.metadata.get("provision"), 99),
-                              n.metadata.get("sub_chunk_index", 0)))
-    return nodes
+    # Chroma returns chunks in insertion order, which is document order, so
+    # the first chunk seen for a provision is its opening chunk.
+    first: dict[str, _AnchorNode] = {}
+    for text, meta in zip(results.get("documents") or [], results.get("metadatas") or []):
+        meta = meta or {}
+        name = meta.get("provision")
+        if name in ANCHOR_PROVISIONS and name not in first:
+            first[name] = _AnchorNode(text, meta)
+    return [first[name] for name in ANCHOR_PROVISIONS if name in first]
 
 
-def retrieve_chunks(index: VectorStoreIndex, description: str, top_k: int = TOP_K):
-    """Anchor provisions plus the top-k most relevant other chunks."""
+def retrieve_chunks(index: VectorStoreIndex, description: str, top_k: int = TOP_K,
+                    char_budget: int = PASSAGE_CHAR_BUDGET):
+    """Anchor chunks first, then the most relevant other chunks, within char_budget."""
     retrieval_query = (
         f"{description} prohibited practices high-risk AI systems Annex III "
         f"transparency obligations Article 5 Article 50"
     )
     anchors = get_anchor_chunks(index)
-    # Over-fetch so that dropping chunks already covered by the anchors still
-    # leaves top_k new ones.
-    retriever = index.as_retriever(similarity_top_k=top_k + 6)
-    searched = [
-        n for n in retriever.retrieve(retrieval_query)
-        if not anchors or n.metadata.get("provision") not in ANCHOR_PROVISIONS
-    ][:top_k]
-    return anchors + searched
+    anchor_texts = {a.text for a in anchors}
+    retriever = index.as_retriever(similarity_top_k=top_k)
+    searched = [n for n in retriever.retrieve(retrieval_query) if n.text not in anchor_texts]
+    return fit_passages(anchors + searched, char_budget)
 
 
 def _passage_label(node) -> str:
@@ -340,19 +351,24 @@ def classify_system(description: str, client: Groq | None = None,
     if index is None:
         index = load_index()
 
-    chunks = retrieve_chunks(index, description)
-    user_prompt = build_user_prompt(description, chunks)
+    def _run(char_budget: int) -> str:
+        chunks = retrieve_chunks(index, description, char_budget=char_budget)
+        return chat(
+            client,
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_prompt(description, chunks)},
+            ],
+            max_tokens=MAX_COMPLETION_TOKENS,
+            temperature=0.0,
+            json_mode=True,
+        )
 
-    raw = chat(
-        client,
-        [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=MAX_COMPLETION_TOKENS,
-        temperature=0.0,
-        json_mode=True,
-    )
+    try:
+        raw = _run(PASSAGE_CHAR_BUDGET)
+    except RequestTooLargeError:
+        # A long description or a lower rate limit: retry once with less text.
+        raw = _run(FALLBACK_PASSAGE_CHAR_BUDGET)
 
     return _parse_response(raw)
 
