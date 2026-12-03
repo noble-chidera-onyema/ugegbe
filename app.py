@@ -564,6 +564,36 @@ def esc(value) -> str:
 
 
 # --- Error boundary helper -------------------------------------------------
+def friendly_error(exc: Exception) -> str:
+    """A calm user-facing message that still says what kind of failure it was.
+
+    No exception text is shown (it can contain request details), only the
+    error type, so the owner can tell a bad API key from a busy service.
+    """
+    name = type(exc).__name__
+    if name in ("AuthenticationError", "PermissionDeniedError"):
+        return (
+            "The language model service rejected Ugegbe's API key, so nothing "
+            "could be processed. This needs fixing by the app owner (update "
+            "GROQ_API_KEY in the app's secrets). Your inputs are saved."
+        )
+    if name == "RateLimitError":
+        return (
+            "The language model service is busy right now (rate limit reached). "
+            "Your inputs are saved. Please wait a minute and try again."
+        )
+    if name == "RequestTooLargeError":
+        return (
+            "That request was too large for the language model service. Try a "
+            "shorter description. Your inputs are saved."
+        )
+    return (
+        "Something went wrong while processing that. Your inputs are saved. "
+        "Please try again. If it keeps happening, the language model service "
+        f"may be temporarily unavailable. (Reference: {name}.)"
+    )
+
+
 def run_safely(label: str, fn, *args, **kwargs):
     """
     Run a backend call inside an error boundary.
@@ -580,13 +610,7 @@ def run_safely(label: str, fn, *args, **kwargs):
     except Exception as exc:  # noqa: BLE001  (we genuinely want to catch everything here)
         # Developer-facing: exact location and type in the console.
         logger.error("Failure in %s: %s\n%s", label, exc, traceback.format_exc())
-        # User-facing: calm, no internals leaked.
-        friendly = (
-            "Something went wrong while processing that. Your inputs are saved. "
-            "Please try again. If it keeps happening, the language model service "
-            "may be temporarily unavailable."
-        )
-        return None, friendly
+        return None, friendly_error(exc)
 
 
 def show_error_fallback(message: str, key: str, state_key: str) -> None:
@@ -1043,10 +1067,7 @@ def screen_ask() -> None:
                 # error boundary too.
                 answer, err = run_safely("grounded_qa", lambda q: get_qa()(q), prompt)
             if err:
-                st.markdown(
-                    "Something went wrong answering that. Please try again. Your "
-                    "earlier messages are still here."
-                )
+                st.markdown(err + " Your earlier messages are still here.")
                 logger.info("grounded_qa error surfaced to user")
             else:
                 st.markdown(answer)
