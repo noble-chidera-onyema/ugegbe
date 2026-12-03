@@ -28,3 +28,7 @@ groq==1.1.1
 # new build_index.py uses pdfplumber instead. The pypdf pin is kept so the
 # Week 2 history reproduces if anyone clones an older commit.
 pdfplumber==0.11.4
+# v5 (December 2026): no new dependencies. Editing this file makes Streamlit
+# Cloud rebuild and restart the app, which is needed after changing modules
+# under src/: app.py caches them with st.cache_resource, so a plain push
+# reruns app.py but keeps serving the previously imported module code.
