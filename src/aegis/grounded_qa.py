@@ -29,6 +29,11 @@ from llama_index.core.settings import Settings
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
 
+try:  # imported as src.aegis.grounded_qa by the app, run directly as a script
+    from src.aegis.llm import chat, get_model
+except ImportError:  # pragma: no cover
+    from llm import chat, get_model
+
 
 # --- Configuration ----------------------------------------------------------
 
@@ -41,9 +46,11 @@ COLLECTION_NAME = "ai_act_v1"
 # than the indexed chunks.
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
-# Llama 3.3 70B on Groq. Switch to llama-3.1-8b-instant for faster/cheaper
-# iteration if the 70B latency becomes a bottleneck during development.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+# The Groq model comes from src/aegis/llm.py (GROQ_MODEL env var, default
+# openai/gpt-oss-120b). gpt-oss is a reasoning model, so the completion limit
+# has to leave room for its reasoning as well as the answer.
+GROQ_MODEL = get_model()  # kept for older imports; calls read get_model() live
+MAX_COMPLETION_TOKENS = 2500
 
 # Five chunks of context. Tunable. The Week 8 evaluation harness will
 # decide whether 3, 5, or 10 retrieves the best accuracy.
@@ -233,16 +240,15 @@ def ask(client: Groq, question: str, retrieved_nodes) -> str:
     """Send question + chunks to Groq, return the generated answer."""
     user_prompt = build_user_prompt(question, retrieved_nodes)
 
-    response = client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[
+    return chat(
+        client,
+        [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
+        max_tokens=MAX_COMPLETION_TOKENS,
         temperature=0.1,  # low temperature for factual, low-creativity answers
-        max_tokens=800,
     )
-    return response.choices[0].message.content
 
 
 def print_chunks(retrieved_nodes) -> None:

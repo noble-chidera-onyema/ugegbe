@@ -24,6 +24,7 @@ Usage, from the project root:
     python -m tests.run_eval --range 31 40
     python -m tests.run_eval --range 1 40 --model llama-3.1-8b-instant
     python -m tests.run_eval --report
+    python -m tests.run_eval --range 1 40 --store eval_combined_v5.json
 """
 
 from __future__ import annotations
@@ -44,6 +45,9 @@ RESULTS_DIR = PROJECT_ROOT / "tests" / "eval_results"
 COMBINED_PATH = RESULTS_DIR / "eval_combined.json"
 
 TIERS = ("prohibited", "high-risk", "limited-risk", "minimal-risk")
+# Columns in the confusion table: the Act's tiers plus "undetermined", which v5
+# returns instead of guessing minimal-risk. An undetermined case counts as wrong.
+GOT_TIERS = TIERS + ("undetermined",)
 
 
 def extract_article_keys(citation: str) -> set:
@@ -118,7 +122,8 @@ def run_batch(lo, hi, model):
     lo = max(1, lo)
     hi = min(len(cases), hi)
     batch = cases[lo - 1:hi]
-    model_name = os.getenv("GROQ_MODEL", "default")
+    from src.aegis.llm import get_model
+    model_name = get_model()
     print(f"Loaded {len(cases)} labelled cases. Running batch {lo}-{hi} ({len(batch)} cases).")
     print(f"Model: {model_name}")
     print("Loading index and client once...")
@@ -201,9 +206,9 @@ def report(cases=None):
         confusion[r["expected_tier"]][r["got_tier"]] += 1
 
     print("\nPer-tier (expected down, got across):")
-    print("  expected \\ got   " + "".join(f"{t[:9]:>11}" for t in TIERS))
+    print("  expected \\ got   " + "".join(f"{t[:9]:>11}" for t in GOT_TIERS))
     for exp in TIERS:
-        line = f"  {exp:14}" + "".join(f"{confusion[exp][g]:>11}" for g in TIERS)
+        line = f"  {exp:14}" + "".join(f"{confusion[exp][g]:>11}" for g in GOT_TIERS)
         tot = sum(confusion[exp].values())
         if tot:
             line += f"   ({confusion[exp][exp]}/{tot})"
@@ -237,9 +242,19 @@ def main():
     ap.add_argument("--range", nargs=2, type=int, metavar=("LO", "HI"),
                     help="Run cases LO to HI (1-indexed, inclusive).")
     ap.add_argument("--model", default=None, help="Override GROQ_MODEL for this run.")
+    ap.add_argument("--store", default=None,
+                    help="Results file name in tests/eval_results/ (default eval_combined.json).")
+    ap.add_argument("--set", default=None,
+                    help="Case file in tests/ (default eval_set.json, e.g. holdout_set.json).")
     ap.add_argument("--report", action="store_true",
                     help="Print the combined report without running anything.")
     args = ap.parse_args()
+
+    global COMBINED_PATH, EVAL_SET_PATH
+    if args.store:
+        COMBINED_PATH = RESULTS_DIR / args.store
+    if args.set:
+        EVAL_SET_PATH = PROJECT_ROOT / "tests" / args.set
 
     if args.report:
         report()

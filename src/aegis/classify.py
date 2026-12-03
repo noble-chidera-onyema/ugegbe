@@ -14,6 +14,19 @@ Changes from v3, each driven by the v3 evaluation results:
    boundary, or a contested or interpretive judgement. Computed in code, not
    dependent on the model setting the flag.
 
+v5 (December 2026), fixes found in live testing after the move to gpt-oss-120b:
+3. Reliability. Groq calls go through src/aegis/llm.py, which retries
+   transient failures and gives the reasoning model enough completion tokens.
+   Classification was failing about half the time on the live app.
+4. No silent downgrade. v4 told the model to answer "minimal-risk" whenever
+   the retrieved passages did not cover the case. A public-authority social
+   scoring system came back minimal-risk because Article 5 was not retrieved.
+   Uncovered or unparseable cases now return "undetermined" with a review flag,
+   never the least-regulated tier.
+5. Core provisions always in context. Article 5 and Annex III are attached to
+   every classification prompt, whatever the similarity search returns, so the
+   prohibited and high-risk checks always have the text they depend on.
+
 Kept from v3: Annex-aware indexing, the provision-start-page citation
 convention, the Article 5 gates and exceptions, the Annex III 5(b) fraud
 carve-out. Those improved citation accuracy and are unchanged.
@@ -40,6 +53,11 @@ from llama_index.core.settings import Settings
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
 
+try:  # imported as src.aegis.classify by the app, as classify by obligations.py
+    from src.aegis.llm import chat, get_model
+except ImportError:  # pragma: no cover
+    from llm import chat, get_model
+
 
 # --- Configuration ----------------------------------------------------------
 
@@ -48,15 +66,27 @@ CHROMA_DB_PATH = PROJECT_ROOT / "chroma_db"
 COLLECTION_NAME = "ai_act_v1"
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-TOP_K = 8
+GROQ_MODEL = get_model()  # kept for older imports; calls read get_model() live
+TOP_K = 4  # similarity-search chunks, on top of the anchor provisions below
+MAX_COMPLETION_TOKENS = 3000  # reasoning tokens count against this on gpt-oss
+
+# Provisions attached to every classification prompt. Step 1 of the decision
+# procedure needs Article 5 and Step 2 needs Annex III; leaving them to the
+# similarity search meant they were sometimes missing.
+ANCHOR_PROVISIONS = ("Article 5", "Annex III")
 WRAP_WIDTH = 88
 
 
 # --- The four tiers ---------------------------------------------------------
 
-Tier = Literal["prohibited", "high-risk", "limited-risk", "minimal-risk"]
+Tier = Literal["prohibited", "high-risk", "limited-risk", "minimal-risk", "undetermined"]
 VALID_TIERS: tuple[Tier, ...] = ("prohibited", "high-risk", "limited-risk", "minimal-risk")
+
+# Returned when the model cannot classify from the passages, or its reply cannot
+# be used. Not one of the Act's tiers: it means "a person must decide", and the
+# UI and obligations report treat it that way.
+UNDETERMINED: Tier = "undetermined"
+MODEL_TIERS = VALID_TIERS + (UNDETERMINED,)
 
 
 @dataclass
@@ -103,12 +133,12 @@ Citation rules:
 Output rules:
 1. Respond with ONLY a JSON object. No preamble. No markdown fences.
 2. Keys: tier, confidence, reasoning, citations, needs_human_review.
-3. tier: one of "prohibited", "high-risk", "limited-risk", "minimal-risk".
+3. tier: one of "prohibited", "high-risk", "limited-risk", "minimal-risk", or "undetermined" (see rule 8).
 4. confidence: one of "high", "medium", "low". Use "high" only when the classification is clear-cut under the decision procedure; use "medium" or "low" whenever the case sits near a tier boundary or depends on an exception.
 5. reasoning: 3 to 6 sentences, grounded in the provided passages.
-6. citations: list of strings per the citation rules above.
+6. citations: list of strings per the citation rules above. Cite the operative Article or Annex point the tier rests on (for example "Article 5(1)(c), page 51" or "Annex III, point 4(a), page 127"). Recitals may be added as support but never as the only citation.
 7. needs_human_review: true if the description is ambiguous, near a tier boundary, depends on an exception or a contested reading, or the passages weakly support the classification.
-8. If the passages do not cover the question, use tier "minimal-risk", confidence "low", needs_human_review true, and say so in reasoning.
+8. If the passages do not let you decide, use tier "undetermined", confidence "low", needs_human_review true, and say in reasoning what is missing. Never use "minimal-risk" as a fallback for a case you could not assess; minimal-risk is a positive finding that no prohibition, Annex III use or Article 50 trigger applies.
 
 This is decision-support for compliance officers, not legal advice. Be cautious. When genuinely in doubt between two tiers, classify higher and flag for human review.
 """
@@ -200,14 +230,58 @@ def load_index() -> VectorStoreIndex:
     return VectorStoreIndex.from_vector_store(vector_store=vector_store)
 
 
+class _AnchorNode:
+    """Minimal stand-in for a retrieved node, so anchors and search results
+    can be formatted by the same prompt builder."""
+
+    def __init__(self, text: str, metadata: dict):
+        self.text = text
+        self.metadata = metadata
+        self.score = None
+
+
+def get_anchor_chunks(index: VectorStoreIndex) -> list:
+    """Every chunk of the ANCHOR_PROVISIONS, in document order.
+
+    Read straight from the Chroma collection behind the index, which works for
+    both the on-disk index and the in-memory one built on Streamlit Cloud.
+    Returns [] if the collection cannot be read, so classification still runs
+    on the similarity search alone.
+    """
+    try:
+        collection = index.vector_store._collection
+        results = collection.get(
+            where={"provision": {"$in": list(ANCHOR_PROVISIONS)}},
+            include=["documents", "metadatas"],
+        )
+    except Exception:  # noqa: BLE001
+        return []
+
+    nodes = [
+        _AnchorNode(text, meta or {})
+        for text, meta in zip(results.get("documents") or [], results.get("metadatas") or [])
+    ]
+    order = {name: i for i, name in enumerate(ANCHOR_PROVISIONS)}
+    nodes.sort(key=lambda n: (order.get(n.metadata.get("provision"), 99),
+                              n.metadata.get("sub_chunk_index", 0)))
+    return nodes
+
+
 def retrieve_chunks(index: VectorStoreIndex, description: str, top_k: int = TOP_K):
-    """Return the top-k most relevant chunks for a system description."""
+    """Anchor provisions plus the top-k most relevant other chunks."""
     retrieval_query = (
         f"{description} prohibited practices high-risk AI systems Annex III "
         f"transparency obligations Article 5 Article 50"
     )
-    retriever = index.as_retriever(similarity_top_k=top_k)
-    return retriever.retrieve(retrieval_query)
+    anchors = get_anchor_chunks(index)
+    # Over-fetch so that dropping chunks already covered by the anchors still
+    # leaves top_k new ones.
+    retriever = index.as_retriever(similarity_top_k=top_k + 6)
+    searched = [
+        n for n in retriever.retrieve(retrieval_query)
+        if not anchors or n.metadata.get("provision") not in ANCHOR_PROVISIONS
+    ][:top_k]
+    return anchors + searched
 
 
 def _passage_label(node) -> str:
@@ -269,17 +343,16 @@ def classify_system(description: str, client: Groq | None = None,
     chunks = retrieve_chunks(index, description)
     user_prompt = build_user_prompt(description, chunks)
 
-    response = client.chat.completions.create(
-        model=os.getenv("GROQ_MODEL", GROQ_MODEL),
-        messages=[
+    raw = chat(
+        client,
+        [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
+        max_tokens=MAX_COMPLETION_TOKENS,
         temperature=0.0,
-        max_tokens=800,
-        response_format={"type": "json_object"},
+        json_mode=True,
     )
-    raw = response.choices[0].message.content
 
     return _parse_response(raw)
 
@@ -288,22 +361,31 @@ def _parse_response(raw: str) -> Classification:
     """Parse and validate the model's JSON response."""
     try:
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("expected a JSON object", raw or "", 0)
     except json.JSONDecodeError as exc:
         return Classification(
-            tier="minimal-risk",
+            tier=UNDETERMINED,
             confidence="low",
-            reasoning=f"Could not parse model response as JSON: {exc}. Raw response preserved below.",
+            reasoning=(
+                "Ugegbe could not read the model's answer, so no tier was "
+                "assigned. Try again, or classify this system manually "
+                f"against the Act. (Technical detail: {exc}.)"
+            ),
             citations=[],
             needs_human_review=True,
             raw_response=raw,
         )
 
-    tier = data.get("tier", "minimal-risk")
-    if tier not in VALID_TIERS:
+    tier = str(data.get("tier", UNDETERMINED)).strip().lower()
+    if tier not in MODEL_TIERS:
         return Classification(
-            tier="minimal-risk",
+            tier=UNDETERMINED,
             confidence="low",
-            reasoning=f"Model returned unrecognised tier '{tier}'. Falling back to minimal-risk and flagging for review.",
+            reasoning=(
+                f"The model returned an unrecognised tier ('{tier}'), so no "
+                "tier was assigned. Classify this system manually against the Act."
+            ),
             citations=[],
             needs_human_review=True,
             raw_response=raw,
@@ -333,13 +415,18 @@ def _parse_response(raw: str) -> Classification:
     text = reasoning.lower()
     structural_flag = any(sig in text for sig in review_signals)
 
-    needs_review = model_flag or (confidence != "high") or structural_flag
+    needs_review = (model_flag or (confidence != "high") or structural_flag
+                    or tier == UNDETERMINED)
+
+    citations = data.get("citations", [])
+    if not isinstance(citations, list):
+        citations = [str(citations)] if citations else []
 
     return Classification(
         tier=tier,
         confidence=confidence,
         reasoning=reasoning,
-        citations=data.get("citations", []),
+        citations=[str(c) for c in citations],
         needs_human_review=needs_review,
         raw_response=raw,
     )

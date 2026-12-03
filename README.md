@@ -26,10 +26,14 @@ with the European Union or any Irish authority.
 
 - **Classify.** Describe an AI system in plain language; get a risk tier with a
   confidence level, grounded reasoning, citations to the governing Article or
-  Annex, and a flag when the case warrants human review.
+  Annex, and a flag when the case warrants human review. When the retrieved
+  text does not support a decision, Ugegbe says "undetermined" rather than
+  defaulting to the lowest tier.
 - **Obligations.** For the assigned tier, a report of the operative Articles,
   each with a source passage from the Act, the page it begins on, and a note
-  explaining why it applies to this specific system.
+  explaining why it applies to this specific system. High-risk reports cover
+  both provider duties (Articles 9 to 17, 43, 49, 72, 73) and deployer duties
+  (Articles 26 and 27), and every tier includes AI literacy (Article 4).
 - **Ask.** Grounded question-and-answer over the Act. Answers cite pages and
   decline when the retrieved passages do not support an answer.
 - **Human in the loop.** A standing caution sits under every classification, and
@@ -44,9 +48,12 @@ The EU AI Act (144 pages) is parsed with pdfplumber and split on Article and
 Annex boundaries, so each chunk knows which provision it belongs to and the page
 that provision begins on. The chunks are embedded with
 sentence-transformers/all-MiniLM-L6-v2 and stored in a local Chroma vector
-store (232 chunks). For a query, a retrieval layer pulls the most relevant
-passages; a Groq-hosted Llama 3.3 70B model takes the system description plus
-those passages and returns a structured classification with citations.
+store (232 chunks). For a classification, Article 5 (prohibited practices) and
+Annex III (high-risk use cases) are always attached, and a retrieval layer adds
+the most relevant other passages. A Groq-hosted model (openai/gpt-oss-120b,
+set with `GROQ_MODEL`) takes the system description plus those passages and
+returns a structured classification with citations. Groq calls retry on rate
+limits and malformed replies (`src/aegis/llm.py`).
 
 Built in Python with Streamlit, LlamaIndex, Chroma, and Groq. Runs locally with
 `streamlit run app.py`. Deployment target is Streamlit Community Cloud first,

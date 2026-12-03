@@ -23,6 +23,7 @@ Copyright (c) 2026 Noble Chidera Onyema. All Rights Reserved.
 
 from __future__ import annotations
 
+import html
 import logging
 import time
 import traceback
@@ -534,7 +535,8 @@ def init_state() -> None:
         "classification": None,   # holds the Classification dataclass after classify
         "report": None,           # holds the ObligationsReport after generate
         "chat_history": [],        # list of (role, text) tuples for the Ask screen
-        "last_error": None,        # for the error-boundary fallback
+        "classify_error": None,    # error-boundary message for the Inventory screen
+        "obligations_error": None, # error-boundary message for the Classification screen
         "review_state": "unreviewed",  # human-in-the-loop: unreviewed | acknowledged | disputed
     }
     for key, value in defaults.items():
@@ -547,8 +549,18 @@ def reset_workflow() -> None:
     st.session_state.system_description = ""
     st.session_state.classification = None
     st.session_state.report = None
-    st.session_state.last_error = None
+    st.session_state.classify_error = None
+    st.session_state.obligations_error = None
     st.session_state.review_state = "unreviewed"
+
+
+def esc(value) -> str:
+    """HTML-escape text before it goes into an unsafe_allow_html block.
+
+    Model output and user text are placed inside custom HTML cards; escaping
+    stops stray angle brackets or markup in that text from breaking the card.
+    """
+    return html.escape(str(value), quote=False)
 
 
 # --- Error boundary helper -------------------------------------------------
@@ -577,7 +589,7 @@ def run_safely(label: str, fn, *args, **kwargs):
         return None, friendly
 
 
-def show_error_fallback(message: str, key: str = "reset") -> None:
+def show_error_fallback(message: str, key: str, state_key: str) -> None:
     """Render the friendly error state with a reset button. No progress is lost.
 
     The key argument makes the reset button unique per screen, so Streamlit
@@ -588,13 +600,13 @@ def show_error_fallback(message: str, key: str = "reset") -> None:
         f"""
         <div class="aegis-card tier-high">
             <div class="tier-label tier-high">Something went wrong</div>
-            <p>{message}</p>
+            <p>{esc(message)}</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    if st.button("Reset and try again", key=f"reset_{key}"):
-        st.session_state.last_error = None
+    if st.button("Dismiss and try again", key=f"reset_{key}"):
+        st.session_state[state_key] = None
         st.rerun()
 
 
@@ -607,12 +619,23 @@ TIER_CLASS = {
     "limited": "tier-limited",
     "minimal-risk": "tier-minimal",
     "minimal": "tier-minimal",
+    # Not an Act tier: the classifier could not decide. Styled as a warning.
+    "undetermined": "tier-high",
+}
+
+TIER_LABEL = {
+    "undetermined": "Undetermined: needs your review",
 }
 
 
 def tier_css_class(tier: str) -> str:
     """Map a tier string to its CSS class, defaulting to limited if unknown."""
-    return TIER_CLASS.get(tier.strip().lower(), "tier-limited")
+    return TIER_CLASS.get(str(tier).strip().lower(), "tier-limited")
+
+
+def tier_label(tier: str) -> str:
+    """Display text for a tier."""
+    return TIER_LABEL.get(str(tier).strip().lower(), str(tier))
 
 
 def skeleton_pause(seconds: float = 0.5) -> None:
@@ -670,38 +693,51 @@ def screen_inventory() -> None:
         classify_clicked = st.button("Classify this system")
     with col2:
         if st.session_state.classification is not None:
-            st.caption("Classified. See the Classification tab.")
+            if description.strip() == st.session_state.system_description:
+                st.caption("Classified. See the Classification tab.")
+            else:
+                st.caption(
+                    "You have edited the description since it was classified. "
+                    "Classify again to update the result."
+                )
 
     if classify_clicked and not st.session_state.get("classify_running", False):
         if not description.strip():
             st.warning("Please describe the system before classifying.")
             return
+
+        # A new request invalidates everything built on the previous one:
+        # the old tier, the human review of it, and any report. Clear them
+        # BEFORE calling the model, so a failed call can never leave the old
+        # system's result on screen next to the new description.
         st.session_state.system_description = description.strip()
-        st.session_state.report = None  # invalidate any prior report
+        st.session_state.classification = None
+        st.session_state.report = None
+        st.session_state.review_state = "unreviewed"
+        st.session_state.classify_error = None
+        st.session_state.obligations_error = None
 
         st.session_state.classify_running = True
-        classify_system = get_classifier()
-        with st.spinner("Reading the Act and classifying the system..."):
-            skeleton_pause(0.5)
-            result, err = run_safely(
-                "classify_system", classify_system, st.session_state.system_description,
-                None, get_index()
-            )
+        try:
+            with st.spinner("Reading the Act and classifying the system..."):
+                skeleton_pause(0.5)
+                result, err = run_safely(
+                    "classify_system",
+                    lambda text: get_classifier()(text, None, get_index()),
+                    st.session_state.system_description,
+                )
+        finally:
+            st.session_state.classify_running = False
+
         if err:
-            st.session_state.last_error = err
+            st.session_state.classify_error = err
         else:
             st.session_state.classification = result
-            st.session_state.last_error = None
-            # A new classification invalidates any prior human review and any
-            # report built on the old tier. Reset both so review status never
-            # leaks from one system to the next.
-            st.session_state.review_state = "unreviewed"
-            st.session_state.report = None
             st.success("Classification complete. Open the Classification tab to see the result.")
-        st.session_state.classify_running = False
 
-    if st.session_state.last_error:
-        show_error_fallback(st.session_state.last_error, key="inventory")
+    if st.session_state.classify_error:
+        show_error_fallback(st.session_state.classify_error, key="inventory",
+                            state_key="classify_error")
 
 
 # --- Screen 2: Classification ----------------------------------------------
@@ -735,24 +771,36 @@ def screen_classification() -> None:
     needs_review = getattr(clf, "needs_human_review", False)
 
     css = tier_css_class(tier)
+    undetermined = str(tier).strip().lower() == "undetermined"
+
+    st.caption(f"System classified: {st.session_state.system_description}")
 
     st.markdown(
         f"""
         <div class="aegis-card {css}">
-            <span class="tier-label {css}">{tier}</span>
-            &nbsp;&nbsp;<span style="color:#6A6A6A;">confidence: {confidence}</span>
+            <span class="tier-label {css}">{esc(tier_label(tier))}</span>
+            &nbsp;&nbsp;<span style="color:#6A6A6A;">confidence: {esc(confidence)}</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    st.markdown("**Why this tier**")
+    if undetermined:
+        st.warning(
+            "Ugegbe could not assign a tier from the text it retrieved. That "
+            "does not mean the system is low-risk. Check it against Article 5 "
+            "(prohibited practices), Article 6 and Annex III (high-risk) and "
+            "Article 50 (transparency), or with qualified counsel, or try "
+            "describing the system in more detail."
+        )
+
+    st.markdown("**Why this tier**" if not undetermined else "**Why no tier was assigned**")
     st.write(reasoning)
 
     if citations:
         st.markdown("**Cited Articles**")
         cite_html = " ".join(
-            f'<span class="aegis-cite">{str(c)}</span>' for c in citations
+            f'<span class="aegis-cite">{esc(c)}</span>' for c in citations
         )
         st.markdown(cite_html, unsafe_allow_html=True)
 
@@ -817,30 +865,38 @@ def screen_classification() -> None:
             st.rerun()
 
     st.divider()
+    if undetermined:
+        st.write(
+            "An obligations report needs a tier. Describe the system in more "
+            "detail on the Inventory tab and classify it again."
+        )
+        return
+
     st.write("Generate the full obligations report for this system:")
     if st.button("View obligations") and not st.session_state.get("obligations_running", False):
         st.session_state.obligations_running = True
-        generate_report = get_report_generator()
-        with st.spinner("Mapping obligations and retrieving source passages..."):
-            skeleton_pause(0.5)
-            report, err = run_safely(
-                "generate_report",
-                generate_report,
-                clf,
-                st.session_state.system_description,
-                None,
-                get_index(),
-            )
+        st.session_state.obligations_error = None
+        try:
+            with st.spinner("Mapping obligations and retrieving source passages..."):
+                skeleton_pause(0.5)
+                report, err = run_safely(
+                    "generate_report",
+                    lambda c, d: get_report_generator()(c, d, None, get_index()),
+                    clf,
+                    st.session_state.system_description,
+                )
+        finally:
+            st.session_state.obligations_running = False
+
         if err:
-            st.session_state.last_error = err
+            st.session_state.obligations_error = err
         else:
             st.session_state.report = report
-            st.session_state.last_error = None
             st.success("Obligations report ready. Open the Obligations tab.")
-        st.session_state.obligations_running = False
 
-    if st.session_state.last_error:
-        show_error_fallback(st.session_state.last_error, key="classification")
+    if st.session_state.obligations_error:
+        show_error_fallback(st.session_state.obligations_error, key="classification",
+                            state_key="obligations_error")
 
 
 # --- Screen 3: Obligations -------------------------------------------------
@@ -876,7 +932,7 @@ def screen_obligations() -> None:
     st.markdown(
         f"""
         <div class="aegis-card {css}">
-            <span class="tier-label {css}">{tier}</span>
+            <span class="tier-label {css}">{esc(tier_label(tier))}</span>
             &nbsp;&nbsp;<span style="color:#6A6A6A;">{len(obligations)} obligation(s)</span>
         </div>
         """,
@@ -900,7 +956,7 @@ def screen_obligations() -> None:
     if notes:
         for note in notes:
             st.markdown(
-                f'<div class="aegis-disclaimer">{note}</div>',
+                f'<div class="aegis-disclaimer">{esc(note)}</div>',
                 unsafe_allow_html=True,
             )
 
@@ -914,9 +970,9 @@ def screen_obligations() -> None:
         applies_because = getattr(ob, "applies_because", "")
 
         if source_page is not None:
-            page_html = f'<span class="aegis-cite">{article}, page {source_page}</span>'
+            page_html = f'<span class="aegis-cite">{esc(article)}, page {esc(source_page)}</span>'
         else:
-            page_html = f'<span class="aegis-cite">{article}</span>'
+            page_html = f'<span class="aegis-cite">{esc(article)}</span>'
 
         # The note block is assembled as a single line with no leading
         # indentation. Streamlit's markdown renderer treats indented HTML as
@@ -927,7 +983,7 @@ def screen_obligations() -> None:
             note_block = (
                 '<div class="aegis-ai-note">'
                 '<div class="aegis-ai-note-label">AI-generated note for your system</div>'
-                f'{applies_because}'
+                f'{esc(applies_because)}'
                 '</div>'
             )
         else:
@@ -935,12 +991,12 @@ def screen_obligations() -> None:
 
         card_html = (
             '<div class="aegis-obligation">'
-            f'<h4>{article}: {title}</h4>'
+            f'<h4>{esc(article)}: {esc(title)}</h4>'
             f'{page_html}'
-            f'&nbsp;<span style="color:#6A6A6A;font-size:0.85rem;">{compliance_level}</span>'
-            f'<p style="margin-top:0.6rem;">{description}</p>'
+            f'&nbsp;<span style="color:#6A6A6A;font-size:0.85rem;">{esc(compliance_level)}</span>'
+            f'<p style="margin-top:0.6rem;">{esc(description)}</p>'
             f'{note_block}'
-            f'<p style="margin-top:0.6rem;"><strong>Checklist:</strong> {checklist_q}</p>'
+            f'<p style="margin-top:0.6rem;"><strong>Checklist:</strong> {esc(checklist_q)}</p>'
             '</div>'
         )
 
@@ -980,11 +1036,12 @@ def screen_ask() -> None:
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        grounded_qa = get_qa()
         with st.chat_message("assistant"):
             with st.spinner("Searching the Act and composing a grounded answer..."):
                 skeleton_pause(0.4)
-                answer, err = run_safely("grounded_qa", grounded_qa, prompt)
+                # get_qa() loads the index on first use, so it runs inside the
+                # error boundary too.
+                answer, err = run_safely("grounded_qa", lambda q: get_qa()(q), prompt)
             if err:
                 st.markdown(
                     "Something went wrong answering that. Please try again. Your "

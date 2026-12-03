@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -43,7 +44,8 @@ from llama_index.vector_stores.chroma import ChromaVectorStore
 
 # Import the Classification dataclass and tier type from the Week 4 module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from classify import Classification, Tier, load_index, classify_system  # noqa: E402
+from classify import Classification, Tier, UNDETERMINED, load_index, classify_system  # noqa: E402
+from llm import chat, get_model  # noqa: E402
 
 
 # --- Configuration ----------------------------------------------------------
@@ -53,10 +55,12 @@ CHROMA_DB_PATH = PROJECT_ROOT / "chroma_db"
 COLLECTION_NAME = "ai_act_v1"
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_MODEL = get_model()  # kept for older imports; calls read get_model() live
 WRAP_WIDTH = 88
+EXPLANATION_MAX_TOKENS = 1500  # gpt-oss reasoning tokens count against this
+EXPLANATION_WORKERS = 4  # per-Article notes are generated in parallel
 
-ComplianceLevel = Literal["required", "recommended", "voluntary", "cease"]
+ComplianceLevel = Literal["required", "conditional", "recommended", "voluntary", "cease"]
 
 
 # --- The obligations rubric (hardcoded from the Act, auditable) ------------
@@ -73,6 +77,21 @@ class ObligationSpec:
     description: str
     checklist_question: str
     compliance_level: ComplianceLevel
+
+
+AI_LITERACY_OBLIGATION = ObligationSpec(
+    article="Article 4",
+    title="AI literacy",
+    description=(
+        "Providers and deployers of any AI system must take measures to ensure, "
+        "to their best extent, a sufficient level of AI literacy among staff "
+        "and others operating or using the system on their behalf, taking into "
+        "account their knowledge, experience and training, the context of use, "
+        "and the people the system is used on. Applies from 2 February 2025."
+    ),
+    checklist_question="Have the people who operate or use this system had training proportionate to their role and the system's risks?",
+    compliance_level="required",
+)
 
 
 PROHIBITED_OBLIGATIONS: list[ObligationSpec] = [
@@ -134,10 +153,12 @@ HIGH_RISK_OBLIGATIONS: list[ObligationSpec] = [
         article="Article 12",
         title="Record-keeping (logging)",
         description=(
-            "Automatically log events relevant to identifying national-level "
-            "risks and substantial modifications throughout the system's "
-            "lifecycle. Logs must be retained for an appropriate period and "
-            "must enable post-market monitoring."
+            "The system must technically allow automatic recording of events "
+            "(logs) over its lifetime. Logging must capture events relevant to "
+            "identifying situations where the system may present a risk under "
+            "Article 79(1) or undergo a substantial modification, to "
+            "post-market monitoring (Article 72), and to the deployer's "
+            "monitoring of operation (Article 26(5))."
         ),
         checklist_question="Does the system automatically log relevant events for post-market monitoring?",
         compliance_level="required",
@@ -217,6 +238,76 @@ HIGH_RISK_OBLIGATIONS: list[ObligationSpec] = [
         checklist_question="Is the system registered in the EU database with all Annex VIII information?",
         compliance_level="required",
     ),
+    ObligationSpec(
+        article="Article 16",
+        title="Other provider obligations: marking, declaration, CE marking, corrective action",
+        description=(
+            "Beyond Articles 9 to 15, the provider must show its name and contact "
+            "address on the system or its documentation, keep documentation and "
+            "logs, draw up an EU declaration of conformity (Article 47), affix "
+            "the CE marking (Article 48), take corrective action and inform "
+            "authorities where needed (Article 20), and meet EU accessibility "
+            "requirements."
+        ),
+        checklist_question="Are the EU declaration of conformity, CE marking and a corrective-action procedure in place?",
+        compliance_level="required",
+    ),
+    ObligationSpec(
+        article="Article 72",
+        title="Post-market monitoring",
+        description=(
+            "The provider must establish and document a post-market monitoring "
+            "system, proportionate to the risks, that actively collects and "
+            "analyses data on the system's performance throughout its lifetime, "
+            "based on a post-market monitoring plan that forms part of the "
+            "technical documentation."
+        ),
+        checklist_question="Is there a documented post-market monitoring plan that collects real-world performance data?",
+        compliance_level="required",
+    ),
+    ObligationSpec(
+        article="Article 73",
+        title="Reporting serious incidents",
+        description=(
+            "Serious incidents must be reported to the market surveillance "
+            "authority of the Member State where they occurred, no later than "
+            "15 days after becoming aware of them. Shorter limits apply: two "
+            "days for a widespread infringement or an incident under Article "
+            "3(49)(b), and ten days where a person has died."
+        ),
+        checklist_question="Is there a procedure to identify and report serious incidents within the Article 73 time limits?",
+        compliance_level="required",
+    ),
+    ObligationSpec(
+        article="Article 26",
+        title="Deployer obligations (if your organisation uses the system)",
+        description=(
+            "An organisation that uses a high-risk system must use it according "
+            "to the provider's instructions, assign human oversight to competent, "
+            "trained staff, ensure input data under its control is relevant and "
+            "representative, monitor operation and report risks and serious "
+            "incidents, keep logs under its control for at least six months, "
+            "inform workers' representatives before workplace use, and inform "
+            "people when the system is used to make or assist decisions about them."
+        ),
+        checklist_question="If you deploy this system, are oversight staff assigned and trained, logs kept for six months, and affected people informed?",
+        compliance_level="required",
+    ),
+    ObligationSpec(
+        article="Article 27",
+        title="Fundamental rights impact assessment (certain deployers)",
+        description=(
+            "Before first use, a fundamental rights impact assessment is "
+            "required from deployers that are public bodies or private entities "
+            "providing public services, and from deployers of Annex III point "
+            "5(b) credit scoring and 5(c) life and health insurance pricing "
+            "systems. Systems under Annex III point 2 (critical infrastructure) "
+            "are excluded."
+        ),
+        checklist_question="Does your organisation fall within Article 27, and if so, has the impact assessment been completed and notified?",
+        compliance_level="conditional",
+    ),
+    AI_LITERACY_OBLIGATION,
 ]
 
 LIMITED_RISK_OBLIGATIONS: list[ObligationSpec] = [
@@ -233,14 +324,17 @@ LIMITED_RISK_OBLIGATIONS: list[ObligationSpec] = [
         checklist_question="Are users clearly informed they are interacting with an AI system?",
         compliance_level="required",
     ),
+    AI_LITERACY_OBLIGATION,
 ]
 
 MINIMAL_RISK_OBLIGATIONS: list[ObligationSpec] = [
+    AI_LITERACY_OBLIGATION,
     ObligationSpec(
         article="Article 95",
         title="Voluntary codes of conduct",
         description=(
-            "No mandatory obligations apply under the Act for this system. "
+            "Apart from AI literacy (Article 4), no mandatory obligations "
+            "apply under the Act for this system. "
             "Article 95 encourages voluntary adoption of codes of conduct "
             "covering the Article 9-15 requirements (the high-risk regime), "
             "applied proportionately. Adoption signals trustworthiness to "
@@ -359,18 +453,19 @@ def explain_obligation(client: Groq, spec: ObligationSpec, system_description: s
     )
 
     try:
-        response = client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
+        return chat(
+            client,
+            [
                 {"role": "system", "content": EXPLANATION_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
+            max_tokens=EXPLANATION_MAX_TOKENS,
             temperature=0.2,
-            max_tokens=200,
         )
-        return response.choices[0].message.content.strip()
-    except Exception as exc:
-        return f"(Explanation unavailable: {exc})"
+    except Exception:  # noqa: BLE001  (the report must still render)
+        # The hardcoded obligation text still shows; the UI hides an empty note.
+        # No exception text here: it would leak internals into the report.
+        return ""
 
 
 # --- The public function --------------------------------------------------
@@ -418,9 +513,23 @@ def generate_report(classification: Classification, system_description: str,
             "tier is correct; if it is not, a different obligation set applies."
         )
 
-    for spec in specs:
+    if classification.tier == UNDETERMINED:
+        report.notes.append(
+            "No risk tier was assigned, so no obligations are listed. Decide the "
+            "tier with the Act (Article 5, Article 6 and Annex III, Article 50) "
+            "or qualified counsel before relying on any obligation set."
+        )
+
+    # The per-Article notes are independent LLM calls, so run them in parallel.
+    with ThreadPoolExecutor(max_workers=EXPLANATION_WORKERS) as pool:
+        explanations = list(pool.map(
+            lambda spec: explain_obligation(client, spec, system_description,
+                                            classification.tier),
+            specs,
+        ))
+
+    for spec, explanation in zip(specs, explanations):
         source_text, source_page = find_source_passage(index, spec.article)
-        explanation = explain_obligation(client, spec, system_description, classification.tier)
 
         report.obligations.append(Obligation(
             article=spec.article,
