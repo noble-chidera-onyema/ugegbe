@@ -571,6 +571,9 @@ def friendly_error(exc: Exception) -> str:
     error type, so the owner can tell a bad API key from a busy service.
     """
     name = type(exc).__name__
+    status = getattr(exc, "status_code", None) or getattr(
+        getattr(exc, "__cause__", None), "status_code", None)
+    reference = f"{name} {status}" if status else name
     if name in ("AuthenticationError", "PermissionDeniedError"):
         return (
             "The language model service rejected Ugegbe's API key, so nothing "
@@ -590,7 +593,7 @@ def friendly_error(exc: Exception) -> str:
     return (
         "Something went wrong while processing that. Your inputs are saved. "
         "Please try again. If it keeps happening, the language model service "
-        f"may be temporarily unavailable. (Reference: {name}.)"
+        f"may be temporarily unavailable. (Reference: {reference}.)"
     )
 
 
