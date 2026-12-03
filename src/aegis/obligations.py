@@ -451,7 +451,13 @@ BATCH_EXPLANATION_SYSTEM_PROMPT = EXPLANATION_SYSTEM_PROMPT.replace(
     "5. Output plain text only. No JSON, no markdown, no preamble.",
     '5. Output ONLY a JSON object mapping each obligation\'s Article label to its '
     'note, for example {"Article 9": "...", "Article 10": "..."}. Include every '
-    "listed Article. Plain sentences inside the strings, no markdown.",
+    "listed Article. Plain sentences inside the strings, no markdown.\n"
+    "6. An obligation marked [conditional] applies only to some organisations. "
+    "Do not say it applies. Say who it applies to, and whether the description "
+    "shows the user is one of them; if the description does not say, write that "
+    "it applies only if they are (for example, a public body or a provider of "
+    "public services). A private company using a system for its own hiring is "
+    "not, by that fact alone, within Article 27.",
 )
 
 
@@ -465,7 +471,8 @@ def explain_obligations(client: Groq, specs: list[ObligationSpec],
     if not specs:
         return {}
     listing = "\n".join(
-        f"- {spec.article} ({spec.title}): {spec.description}" for spec in specs
+        f"- {spec.article} ({spec.title}) [{spec.compliance_level}]: {spec.description}"
+        for spec in specs
     )
     user_prompt = (
         f"Assigned tier (already decided, do not question it): {tier}\n\n"

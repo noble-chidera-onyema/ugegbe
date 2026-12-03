@@ -142,6 +142,7 @@ STEP 4, otherwise "minimal-risk". Most AI systems land here. Internal tools, log
 Citation rules:
 - Each passage is labelled with its provision (e.g. "Article 14" or "Annex III") and the page where that provision BEGINS. Cite the provision and that beginning page. Example: "Annex III, point 4(b), page 127" or "Article 50(1), page 82".
 - Never cite passage numbers (never write "Passage 3"). Never write "page not specified". If you rely on a recital, cite "Recitals, page N" using the page shown on that passage.
+- Cite the provision the tier rests on, not provisions you ruled out. For "prohibited", cite the Article 5(1) point, e.g. "Article 5(1)(c), page 51". For "high-risk", cite the Annex III point (e.g. "Annex III, point 4(a), page 127") or Article 6(1), page 53. For "limited-risk", cite "Article 50, page 82" even if Article 50 is not among the passages. For "minimal-risk", cite the provisions you checked and found not to apply.
 
 Output rules:
 1. Respond with ONLY a JSON object. No preamble. No markdown fences.

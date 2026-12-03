@@ -532,6 +532,11 @@ def init_state() -> None:
     """Initialise shared session state. Survives reruns; cleared on tab close."""
     defaults = {
         "system_description": "",
+        # The text box's own state, under a fixed widget key. Without a key the
+        # widget's identity changed whenever system_description changed, and
+        # Streamlit silently discarded the first edit made after each
+        # classification.
+        "description_input": "",
         "classification": None,   # holds the Classification dataclass after classify
         "report": None,           # holds the ObligationsReport after generate
         "chat_history": [],        # list of (role, text) tuples for the Ask screen
@@ -547,6 +552,7 @@ def init_state() -> None:
 def reset_workflow() -> None:
     """Clear the workflow state but keep the app running. Used by the reset button."""
     st.session_state.system_description = ""
+    st.session_state.description_input = ""
     st.session_state.classification = None
     st.session_state.report = None
     st.session_state.classify_error = None
@@ -704,7 +710,7 @@ def screen_inventory() -> None:
 
     description = st.text_area(
         "What does the system do?",
-        value=st.session_state.system_description,
+        key="description_input",
         height=160,
         placeholder=(
             "Example: An AI tool that automatically ranks job candidates by "
@@ -718,15 +724,9 @@ def screen_inventory() -> None:
     col1, col2 = st.columns([1, 3])
     with col1:
         classify_clicked = st.button("Classify this system")
-    with col2:
-        if st.session_state.classification is not None:
-            if description.strip() == st.session_state.system_description:
-                st.caption("Classified. See the Classification tab.")
-            else:
-                st.caption(
-                    "You have edited the description since it was classified. "
-                    "Classify again to update the result."
-                )
+    # Filled at the end of this function, after any classification on this
+    # run, so the caption never describes the state from before the click.
+    status_slot = col2.empty()
 
     if classify_clicked and not st.session_state.get("classify_running", False):
         if not description.strip():
@@ -761,6 +761,15 @@ def screen_inventory() -> None:
         else:
             st.session_state.classification = result
             st.success("Classification complete. Open the Classification tab to see the result.")
+
+    if st.session_state.classification is not None:
+        if description.strip() == st.session_state.system_description:
+            status_slot.caption("Classified. See the Classification tab.")
+        else:
+            status_slot.caption(
+                "You have edited the description since it was classified. "
+                "Classify again to update the result."
+            )
 
     if st.session_state.classify_error:
         show_error_fallback(st.session_state.classify_error, key="inventory",
